@@ -1,4 +1,4 @@
-name: 清理旧 ImmortalWrt-24.10 Releases 和 Tags
+name: 清理历史 Actions 运行记录与旧 Releases
 
 on:
   workflow_dispatch:
@@ -8,13 +8,19 @@ on:
         type: boolean
         required: true
         default: false
-      retain_count:
-        description: '保留最新的 Release 数量（0=全删，推荐 3~10）'
+      retain_runs:
+        description: '保留最新的 Actions 运行记录数量（推荐 1）'
+        type: string
+        required: false
+        default: '1'
+      retain_releases:
+        description: '保留最新的 Releases 数量（推荐 3~5）'
         type: string
         required: false
         default: '5'
 
 permissions:
+  actions: write
   contents: write
 
 jobs:
@@ -23,16 +29,10 @@ jobs:
     if: github.event.inputs.confirm_cleanup == 'true'
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # 可选，如果后续需要完整 git 历史
-
-      - name: 安装工具（最新 gh CLI）
+      - name: 安装工具（gh CLI & jq）
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq
-          # 安装最新 gh（ubuntu-latest 的 gh 可能较旧，避免 bug）
+          sudo apt-get install -y jq curl
           curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list
           sudo apt-get update
@@ -40,93 +40,90 @@ jobs:
           gh --version
           jq --version
 
-      - name: 设置保留数量
+      - name: 设置参数
         id: params
         run: |
-          RETAIN="${{ github.event.inputs.retain_count }}"
-          if ! [[ "$RETAIN" =~ ^[0-9]+$ ]] || [ "$RETAIN" -lt 0 ]; then
-            echo "无效保留数量，使用默认 5"
-            RETAIN=5
+          RETAIN_RUNS="${{ github.event.inputs.retain_runs }}"
+          if ! [[ "$RETAIN_RUNS" =~ ^[0-9]+$ ]] || [ "$RETAIN_RUNS" -lt 0 ]; then
+            RETAIN_RUNS=1
           fi
-          echo "retain=$RETAIN" >> $GITHUB_OUTPUT
-          echo "保留最新的 $RETAIN 个 Release"
+          echo "retain_runs=$RETAIN_RUNS" >> $GITHUB_OUTPUT
 
-      - name: 清理旧 Releases（自动尝试清理关联 Tag）
+          RETAIN_REL="${{ github.event.inputs.retain_releases }}"
+          if ! [[ "$RETAIN_REL" =~ ^[0-9]+$ ]] || [ "$RETAIN_REL" -lt 0 ]; then
+            RETAIN_REL=5
+          fi
+          echo "retain_releases=$RETAIN_REL" >> $GITHUB_OUTPUT
+
+          echo "配置参数：保留最后 $RETAIN_RUNS 个 Action 运行记录，保留最后 $RETAIN_REL 个 Release。"
+
+      - name: 清理历史 Actions 运行记录（只保留最后 N 个）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          RETAIN=${{ steps.params.outputs.retain_runs }}
+          REPO="${{ github.repository }}"
+          
+          echo "获取仓库所有 Workflow ID..."
+          WORKFLOW_IDS=$(gh api "repos/$REPO/actions/workflows" --jq '.workflows[].id')
+          
+          for wf_id in $WORKFLOW_IDS; do
+            echo "检查 Workflow ID: $wf_id"
+            RUNS_JSON=$(gh api "repos/$REPO/actions/workflows/$wf_id/runs?per_page=100" --paginate)
+            
+            # 按创建时间排序，获取除最后 RTAIN 个之外的所有 run id
+            RUN_IDS_TO_DELETE=$(echo "$RUNS_JSON" | jq --argjson retain "$RETAIN" '
+              .workflow_runs | sort_by(.created_at) | reverse | .[$retain:][] | .id
+            ' || echo "")
+            
+            if [ -z "$RUN_IDS_TO_DELETE" ]; then
+              echo "  该 Workflow 无需清理。"
+              continue
+            fi
+            
+            for run_id in $RUN_IDS_TO_DELETE; do
+              echo "  正在删除 Run ID: $run_id"
+              gh api -X DELETE "repos/$REPO/actions/runs/$run_id" --silent || true
+            done
+          done
+          echo "Actions 运行记录清理完成！"
 
-          RETAIN=${{ steps.params.outputs.retain }}
-
-          echo "列出匹配的 Releases（按创建时间降序）..."
+      - name: 清理旧 Releases 和 Tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RETAIN=${{ steps.params.outputs.retain_releases }}
+          
+          echo "列出所有 Releases（按创建时间降序）..."
           RELEASES_JSON=$(gh release list --json tagName,name,createdAt --limit 1000 --jq '
-            sort_by(.createdAt) | reverse |
-            map(select(.name | test("ImmortalWrt-24.10"; "i")))
+            sort_by(.createdAt) | reverse
           ') || { echo "获取 Releases 失败"; exit 1; }
-
+          
           COUNT=$(echo "$RELEASES_JSON" | jq 'length' || echo 0)
-          echo "找到 $COUNT 个匹配 Releases"
-
-          if [ "$COUNT" -eq 0 ]; then
-            echo "无匹配 Release，跳过"
+          echo "总计 $COUNT 个 Releases"
+          
+          if [ "$COUNT" -le "$RETAIN" ]; then
+            echo "Releases 数量未超过保留阈值 ($RETAIN)，跳过清理。"
             exit 0
           fi
-
+          
           TO_DELETE=$(echo "$RELEASES_JSON" | jq -r --argjson r "$RETAIN" '
-            if $r >= length then empty
-            else .[$r:][] | .tagName
-            end
+            .[$r:][] | .tagName
           ' || echo "")
-
+          
           if [ -z "$TO_DELETE" ]; then
-            echo "无需删除（数量 ≤ $RETAIN）"
+            echo "无需删除 Release。"
           else
-            echo "待处理（删除 Release + Tag）："
-            echo "$TO_DELETE" | sort -u
-
-            while IFS= read -r tag; do
+            echo "待删除的旧 Releases：$TO_DELETE"
+            for tag in $TO_DELETE; do
               [ -z "$tag" ] && continue
-              echo "处理 tag: $tag"
-
-              # 检查 Release 是否存在
-              if gh release view "$tag" --json id >/dev/null 2>&1; then
-                echo "  → Release 存在，删除 Release + 自动清理 Tag"
-                for try in {1..3}; do
-                  if gh release delete "$tag" --cleanup-tag --yes; then
-                    echo "  成功删除 Release & Tag"
-                    break
-                  fi
-                  echo "  删除 Release 失败（尝试 $try/3），可能是网络问题，重试..."
-                  sleep $((try * 5))
-                done || echo "  Release 删除失败，继续尝试直接删 Tag"
-              else
-                echo "  → 无 Release（release not found），直接处理 Tag"
-              fi
-
-              # 无论如何，确保 Tag 被删除（容错 422）
-              echo "  确保 Tag 已删除..."
-              deleted=false
-              for try in {1..3}; do
-                if OUTPUT=$(gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$tag" 2>&1); then
-                  echo "  Tag 删除成功"
-                  deleted=true
-                  break
-                elif echo "$OUTPUT" | grep -qi "Reference does not exist\|not found\|422"; then
-                  echo "  Tag 已不存在，视为已清理"
-                  deleted=true
-                  break
-                else
-                  echo "  删除 Tag 失败（尝试 $try/3）：$OUTPUT"
-                  sleep $((try * 5))
-                fi
-              done
-              if [ "$deleted" != true ]; then
-                echo "Tag $tag 删除失败，停止清理" >&2
-                exit 1
-              fi
-            done <<< "$TO_DELETE"
+              echo "删除 Release & Tag: $tag"
+              gh release delete "$tag" --cleanup-tag --yes || true
+            done
           fi
+          echo "Releases 清理完成！"
 
       - name: 清理孤立 Tags（不属于任何 Release 的 tag）
         env:
@@ -193,8 +190,7 @@ jobs:
           echo "=== 清理后剩余状态 ==="
           echo "剩余 Releases（前10）："
           gh release list --limit 10 --json name,tagName,createdAt --jq '
-            sort_by(.createdAt) | reverse |
-            map(select(.name | test("ImmortalWrt-24.10"; "i")))
+            sort_by(.createdAt) | reverse
           ' || echo "无"
 
           echo -e "\n剩余 Tags（前10）："
