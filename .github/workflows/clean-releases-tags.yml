@@ -26,7 +26,7 @@ permissions:
 jobs:
   cleanup:
     runs-on: ubuntu-latest
-    if: github.event.inputs.confirm_cleanup == 'true'
+    if: github.event.inputs.confirm_cleanup == 'true' || inputs.confirm_cleanup == true
 
     steps:
       - name: 安装工具（gh CLI & jq）
